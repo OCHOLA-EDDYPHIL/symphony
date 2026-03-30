@@ -336,6 +336,7 @@ defmodule SymphonyElixir.StatusDashboard do
         rate_limits = Map.get(snapshot, :rate_limits)
         project_link_lines = format_project_link_lines()
         project_refresh_line = format_project_refresh_line(Map.get(snapshot, :polling))
+        recent_event_lines = format_recent_events(running)
         codex_input_tokens = Map.get(codex_totals, :input_tokens, 0)
         codex_output_tokens = Map.get(codex_totals, :output_tokens, 0)
         codex_total_tokens = Map.get(codex_totals, :total_tokens, 0)
@@ -372,6 +373,7 @@ defmodule SymphonyElixir.StatusDashboard do
          ] ++
            running_rows ++
            running_to_backoff_spacer ++
+           recent_event_lines ++
            [colorize("├─ Backoff queue", @ansi_bold), "│"] ++
            backoff_rows ++
            [closing_border()])
@@ -426,6 +428,98 @@ defmodule SymphonyElixir.StatusDashboard do
   defp format_project_refresh_line(_) do
     colorize("│ Next refresh: ", @ansi_bold) <> colorize("n/a", @ansi_gray)
   end
+
+  defp format_recent_events(running) when is_list(running) do
+    entries =
+      running
+      |> Enum.flat_map(fn entry ->
+        events = Map.get(entry, :recent_events, [])
+
+        events
+        |> Enum.map(fn event ->
+          identifier = Map.get(entry, :identifier, "unknown")
+          at = format_event_time(event.at)
+          summary = format_recent_event_summary(event)
+          "│ #{identifier} #{at} #{truncate(summary, 160)}"
+        end)
+      end)
+
+    case entries do
+      [] ->
+        []
+
+      _ ->
+        [colorize("├─ Recent events", @ansi_bold), "│"] ++ entries ++ ["│"]
+    end
+  end
+
+  defp format_recent_events(_running), do: []
+
+  defp format_recent_event_summary(event) do
+    label = format_recent_event_label(event)
+    event_type = Map.get(event, :event)
+
+    cond do
+      is_binary(event[:tool]) ->
+        tool = String.trim(event.tool)
+        base = if tool == "", do: label, else: "#{label}: #{tool}"
+        base <> format_recent_event_args(event[:args])
+
+      is_binary(event[:command]) or event_type in [:exec_command_begin, :exec_command_end] ->
+        command = event[:command]
+        command = if is_binary(command), do: String.trim(command), else: ""
+        base = if command == "", do: label, else: "#{label}: #{command}"
+        format_recent_event_exit(base, event[:exit_code])
+
+      true ->
+        label
+    end
+  end
+
+  defp format_recent_event_label(event) do
+    case Map.get(event, :label) || Map.get(event, :message) do
+      label when is_binary(label) -> label
+      nil -> "event"
+      label -> label |> inspect(limit: 6) |> String.replace("\n", " ")
+    end
+  end
+
+  defp format_recent_event_args(nil), do: ""
+  defp format_recent_event_args(args) do
+    rendered =
+      case args do
+        value when is_binary(value) ->
+          value
+          |> String.replace("\n", " ")
+          |> sanitize_ansi_and_control_bytes()
+          |> String.trim()
+
+        value ->
+          value
+          |> inspect(limit: 6, printable_limit: 200)
+          |> String.replace("\n", " ")
+          |> sanitize_ansi_and_control_bytes()
+          |> String.trim()
+      end
+      |> truncate(200)
+
+    if rendered == "", do: "", else: " args: #{rendered}"
+  end
+
+  defp format_recent_event_exit(base, exit_code) when is_integer(exit_code),
+    do: "#{base} (exit #{exit_code})"
+
+  defp format_recent_event_exit(base, _exit_code), do: base
+
+  defp format_event_time(%DateTime{} = datetime) do
+    datetime
+    |> DateTime.to_time()
+    |> Time.truncate(:second)
+    |> Time.to_string()
+    |> Kernel.<>("|")
+  end
+
+  defp format_event_time(_datetime), do: "n/a|"
 
   defp linear_project_url(project_slug), do: "https://linear.app/project/#{project_slug}/issues"
 

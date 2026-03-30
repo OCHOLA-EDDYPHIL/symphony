@@ -168,13 +168,23 @@ defmodule SymphonyElixirWeb.Presenter do
   end
 
   defp recent_events_payload(running) do
-    [
+    events = Map.get(running, :recent_events, [])
+
+    events
+    |> Enum.map(fn event ->
+      label = Map.get(event, :label) || Map.get(event, :message)
+
       %{
-        at: iso8601(running.last_codex_timestamp),
-        event: running.last_codex_event,
-        message: summarize_message(running.last_codex_message)
+        at: iso8601(event.at),
+        event: event.event,
+        label: label,
+        message: if(label, do: summarize_message(label), else: nil),
+        tool: Map.get(event, :tool),
+        args: Map.get(event, :args),
+        command: Map.get(event, :command),
+        exit_code: Map.get(event, :exit_code)
       }
-    ]
+    end)
     |> Enum.reject(&is_nil(&1.at))
   end
 

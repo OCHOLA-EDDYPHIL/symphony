@@ -711,6 +711,7 @@ defmodule SymphonyElixir.Orchestrator do
             last_codex_message: nil,
             last_codex_timestamp: nil,
             last_codex_event: nil,
+            recent_events: [],
             codex_app_server_pid: nil,
             codex_input_tokens: 0,
             codex_output_tokens: 0,
@@ -1122,6 +1123,7 @@ defmodule SymphonyElixir.Orchestrator do
           last_codex_timestamp: metadata.last_codex_timestamp,
           last_codex_message: metadata.last_codex_message,
           last_codex_event: metadata.last_codex_event,
+          recent_events: Map.get(metadata, :recent_events, []),
           runtime_seconds: running_seconds(metadata.started_at, now)
         }
       end)
@@ -1179,6 +1181,7 @@ defmodule SymphonyElixir.Orchestrator do
     last_reported_output = Map.get(running_entry, :codex_last_reported_output_tokens, 0)
     last_reported_total = Map.get(running_entry, :codex_last_reported_total_tokens, 0)
     turn_count = Map.get(running_entry, :turn_count, 0)
+    recent_events = update_recent_events(running_entry, update)
 
     {
       Map.merge(running_entry, %{
@@ -1186,6 +1189,7 @@ defmodule SymphonyElixir.Orchestrator do
         last_codex_message: summarize_codex_update(update),
         session_id: session_id_for_update(running_entry.session_id, update),
         last_codex_event: event,
+        recent_events: recent_events,
         codex_app_server_pid: codex_app_server_pid_for_update(codex_app_server_pid, update),
         codex_input_tokens: codex_input_tokens + token_delta.input_tokens,
         codex_output_tokens: codex_output_tokens + token_delta.output_tokens,
@@ -1241,6 +1245,266 @@ defmodule SymphonyElixir.Orchestrator do
       message: update[:payload] || update[:raw],
       timestamp: update[:timestamp]
     }
+  end
+
+  defp update_recent_events(running_entry, update) do
+    events = Map.get(running_entry, :recent_events, [])
+
+    case summarize_codex_update_for_recent_events(update) do
+      nil ->
+        events
+
+      event ->
+        limit = event_history_limit()
+        events = events ++ [event]
+
+        if is_integer(limit) and limit > 0 do
+          Enum.take(events, -limit)
+        else
+          events
+        end
+    end
+  end
+
+  defp summarize_codex_update_for_recent_events(%{event: event, payload: payload, timestamp: timestamp} = _update) do
+    payload = payload || %{}
+
+    cond do
+      event in [:tool_call_completed, :tool_call_failed, :unsupported_tool_call] ->
+        tool = payload |> tool_call_name() |> normalize_tool_name()
+        args = tool_call_args(payload)
+
+        %{
+          at: timestamp,
+          event: event,
+          label: "tool #{tool_status_label(event)}",
+          tool: tool || "unknown",
+          args: redact_args(args)
+        }
+
+      event == :notification ->
+        method = map_value(payload, ["method", :method])
+
+        case method do
+          "codex/event/exec_command_begin" ->
+            command = normalize_command(extract_exec_command(payload))
+
+            %{
+              at: timestamp,
+              event: :exec_command_begin,
+              label: "exec started",
+              command: command
+            }
+
+          "codex/event/exec_command_end" ->
+            command = normalize_command(extract_exec_command(payload))
+            exit_code = normalize_exit_code(extract_exec_exit_code(payload))
+
+            %{
+              at: timestamp,
+              event: :exec_command_end,
+              label: "exec completed",
+              command: command,
+              exit_code: exit_code
+            }
+
+          "codex/event/mcp_tool_call_begin" ->
+            %{
+              at: timestamp,
+              event: :mcp_tool_call_begin,
+              label: "mcp tool call started",
+              tool: payload |> mcp_tool_call_name() |> normalize_tool_name()
+            }
+
+          "codex/event/mcp_tool_call_end" ->
+            %{
+              at: timestamp,
+              event: :mcp_tool_call_end,
+              label: "mcp tool call completed",
+              tool: payload |> mcp_tool_call_name() |> normalize_tool_name()
+            }
+
+          _ ->
+            nil
+        end
+
+      true ->
+        nil
+    end
+  end
+
+  defp tool_status_label(:tool_call_completed), do: "completed"
+  defp tool_status_label(:tool_call_failed), do: "failed"
+  defp tool_status_label(:unsupported_tool_call), do: "unsupported"
+  defp tool_status_label(_), do: "completed"
+
+  defp normalize_command(command) when is_binary(command),
+    do: truncate_string(command, 200)
+
+  defp normalize_command(command) when is_list(command),
+    do: command |> to_string() |> truncate_string(200)
+
+  defp normalize_command(_command), do: nil
+
+  defp normalize_tool_name(tool) when is_binary(tool),
+    do: truncate_string(tool, 120)
+
+  defp normalize_tool_name(tool) when is_atom(tool),
+    do: tool |> Atom.to_string() |> truncate_string(120)
+
+  defp normalize_tool_name(tool) when is_list(tool),
+    do: tool |> to_string() |> truncate_string(120)
+
+  defp normalize_tool_name(_tool), do: nil
+
+  defp normalize_exit_code(exit_code) when is_integer(exit_code), do: exit_code
+
+  defp normalize_exit_code(exit_code) when is_binary(exit_code) do
+    case Integer.parse(exit_code) do
+      {value, ""} -> value
+      _ -> nil
+    end
+  end
+
+  defp normalize_exit_code(_exit_code), do: nil
+
+  defp extract_exec_command(payload) do
+    map_path(payload, ["params", "msg", "command"]) ||
+      map_path(payload, [:params, :msg, :command]) ||
+      map_path(payload, ["params", "msg", "parsed_cmd"]) ||
+      map_path(payload, [:params, :msg, :parsed_cmd])
+  end
+
+  defp extract_exec_exit_code(payload) do
+    map_path(payload, ["params", "msg", "exit_code"]) ||
+      map_path(payload, [:params, :msg, :exit_code]) ||
+      map_path(payload, ["params", "msg", "exitCode"]) ||
+      map_path(payload, [:params, :msg, :exitCode])
+  end
+
+  defp tool_call_name(payload) do
+    map_path(payload, ["params", "tool"]) ||
+      map_path(payload, ["params", "name"]) ||
+      map_path(payload, [:params, :tool]) ||
+      map_path(payload, [:params, :name])
+  end
+
+  defp tool_call_args(payload) do
+    map_path(payload, ["params", "args"]) ||
+      map_path(payload, ["params", "arguments"]) ||
+      map_path(payload, ["params", "input"]) ||
+      map_path(payload, [:params, :args]) ||
+      map_path(payload, [:params, :arguments]) ||
+      map_path(payload, [:params, :input])
+  end
+
+  defp mcp_tool_call_name(payload) do
+    map_path(payload, ["params", "msg", "tool"]) ||
+      map_path(payload, ["params", "msg", "name"]) ||
+      map_path(payload, ["params", "msg", "tool_name"]) ||
+      map_path(payload, ["params", "msg", "toolName"]) ||
+      map_path(payload, [:params, :msg, :tool]) ||
+      map_path(payload, [:params, :msg, :name]) ||
+      map_path(payload, [:params, :msg, :tool_name]) ||
+      map_path(payload, [:params, :msg, :toolName])
+  end
+
+  defp redact_args(nil), do: nil
+  defp redact_args(value, depth \\ 0)
+  defp redact_args(value, depth) when depth > 3, do: "[truncated]"
+
+  defp redact_args(value, depth) when is_map(value) do
+    if depth > 0 and map_size(value) > 20 do
+      "[truncated]"
+    else
+      value
+      |> Enum.take(20)
+      |> Enum.map(fn {key, inner} ->
+        key_string = to_string(key)
+
+        if String.match?(key_string, ~r/(token|secret|password|key|authorization|cookie)/i) do
+          {key, "[redacted]"}
+        else
+          {key, redact_args(inner, depth + 1)}
+        end
+      end)
+      |> Enum.into(%{})
+    end
+  end
+
+  defp redact_args(value, depth) when is_list(value) do
+    if depth > 0 and length(value) > 20 do
+      "[truncated]"
+    else
+      value
+      |> Enum.take(20)
+      |> Enum.map(&redact_args(&1, depth + 1))
+    end
+  end
+
+  defp redact_args(value, _depth) when is_binary(value) do
+    truncate_string(value, 200)
+  end
+
+  defp redact_args(value, _depth), do: value
+
+  defp truncate_string(value, max) when is_binary(value) and byte_size(value) > max do
+    value |> String.slice(0, max) |> Kernel.<>("...")
+  end
+
+  defp truncate_string(value, _max), do: value
+
+  defp map_value(data, keys) when is_map(data) and is_list(keys) do
+    Enum.find_value(keys, fn key ->
+      case fetch_map_key(data, key) do
+        {:ok, value} -> value
+        :error -> nil
+      end
+    end)
+  end
+
+  defp map_value(_data, _keys), do: nil
+
+  defp map_path(data, []), do: data
+
+  defp map_path(data, [key | rest]) when is_map(data) do
+    case fetch_map_key(data, key) do
+      {:ok, value} -> map_path(value, rest)
+      :error -> nil
+    end
+  end
+
+  defp map_path(_data, _path), do: nil
+
+  defp fetch_map_key(map, key) when is_map(map) do
+    case Map.fetch(map, key) do
+      {:ok, value} ->
+        {:ok, value}
+
+      :error ->
+        alternate = alternate_key(key)
+
+        if alternate == key do
+          :error
+        else
+          Map.fetch(map, alternate)
+        end
+    end
+  end
+
+  defp alternate_key(key) when is_binary(key) do
+    String.to_existing_atom(key)
+  rescue
+    ArgumentError -> key
+  end
+
+  defp alternate_key(key) when is_atom(key), do: Atom.to_string(key)
+  defp alternate_key(key), do: key
+
+  defp event_history_limit do
+    Config.settings!().observability.event_history_limit
+  rescue
+    _ -> 10
   end
 
   defp schedule_tick(%State{} = state, delay_ms) when is_integer(delay_ms) and delay_ms >= 0 do
